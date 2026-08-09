@@ -1,0 +1,13 @@
+{
+  "document_type": "vehicle_return_attestation",
+  "evidence_set": "CSV-LIFE-002",
+  "attestor_role": "renter",
+  "vehicle": "CarShareVerify lifecycle vehicle CSV-LIFE-002",
+  "captured_at_utc": "2026-08-09T10:38:00Z",
+  "return_deadline_utc": "2026-08-09T11:00:00Z",
+  "fuel_percent": 82,
+  "odometer_km": 10120,
+  "cabin_condition": "clean with no litter, stains, or unusual odor",
+  "exterior_condition": "no new material or cosmetic damage; pre-existing rear-bumper mark unchanged",
+  "keys_returned": true
+}

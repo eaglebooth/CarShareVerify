@@ -1,0 +1,20 @@
+.policy-section.policy-section-wide {
+  grid-template-columns: 1.15fr 0.85fr;
+  gap: 56px;
+}
+
+.policy-title-wide {
+  max-width: 720px;
+  font-size: clamp(50px, 4.4vw, 72px);
+}
+
+@media (max-width: 900px) {
+  .policy-section.policy-section-wide {
+    grid-template-columns: 1fr;
+    gap: 48px;
+  }
+
+  .policy-title-wide {
+    max-width: none;
+  }
+}

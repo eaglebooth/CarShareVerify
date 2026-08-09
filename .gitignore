@@ -1,0 +1,15 @@
+# Frontend build and local state
+frontend/node_modules/
+frontend/.next/
+frontend/.env.local
+frontend/.vercel/
+
+# Python test cache
+__pycache__/
+*.py[cod]
+
+# Editor and operating-system files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

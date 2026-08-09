@@ -1,0 +1,12 @@
+{
+  "document_type": "vehicle_pickup_attestation",
+  "evidence_set": "CSV-LIFE-002",
+  "attestor_role": "owner",
+  "vehicle": "CarShareVerify lifecycle vehicle CSV-LIFE-002",
+  "captured_at_utc": "2026-08-09T08:00:00Z",
+  "fuel_percent": 80,
+  "odometer_km": 10000,
+  "cabin_condition": "clean with no litter, stains, or unusual odor",
+  "exterior_condition": "no material damage; one documented pre-existing cosmetic mark on the rear bumper",
+  "handover_confirmed": true
+}

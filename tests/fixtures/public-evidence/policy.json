@@ -1,0 +1,13 @@
+{
+  "document_type": "carshare_return_policy",
+  "evidence_set": "CSV-LIFE-002",
+  "vehicle": "CarShareVerify lifecycle vehicle CSV-LIFE-002",
+  "pickup_fuel_percent": 80,
+  "return_deadline_utc": "2026-08-09T11:00:00Z",
+  "terms": {
+    "full_refund": "Return on time with fuel at or above 80 percent, no material new damage, and no heavy cabin contamination.",
+    "minor_deduction": "A fixed minor band may apply only to verified low fuel, light cleaning, cosmetic damage, or a short delay.",
+    "major_deduction": "The fixed major band may apply only to verified severe fuel shortage, heavy contamination, material new damage, or a material delay."
+  },
+  "locked_before_pickup": true
+}
