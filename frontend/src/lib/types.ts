@@ -6,6 +6,7 @@ export type RentalState = {
   return_rule: string;
   policy_url: string;
   policy_digest: string;
+  deadline: string;
   pickup_owner_url: string;
   pickup_renter_url: string;
   return_owner_url: string;
@@ -20,8 +21,6 @@ export type RentalState = {
   damage: string;
   timing: string;
   reason: string;
-  owner_recovery: string;
-  renter_recovery: string;
 };
 
 export type GlobalState = {

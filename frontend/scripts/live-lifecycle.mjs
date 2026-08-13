@@ -53,6 +53,10 @@ const evidence = {
 const deposit = BigInt(process.env.DEPOSIT_WEI || "1000");
 const minor = BigInt(process.env.MINOR_DEDUCTION_WEI || "200");
 const major = BigInt(process.env.MAJOR_DEDUCTION_WEI || "600");
+const expectedDecision = process.env.EXPECTED_DECISION || "FULL_REFUND";
+const vehicle = process.env.VEHICLE || "CarShareVerify lifecycle vehicle CSV-LIFE-002";
+const returnRule = process.env.RETURN_RULE
+  || "Return before the locked deadline with fuel at or above 80%, a clean cabin, and no new material damage.";
 
 const readJson = async (client, functionName, args = []) =>
   JSON.parse(await client.readContract({ address: contract, functionName, args }));
@@ -104,27 +108,24 @@ let rental = process.env.RENTAL_ID === undefined
   : await readJson(renterClient, "get_rental", [rentalId]);
 
 if (rental === undefined) {
+  const deadline = process.env.RECOVERY_DEADLINE_ISO
+    || new Date(Date.now() + 60 * 60 * 1000).toISOString();
   const opened = await write(renterClient, "open_rental", [
     owner.address,
-    "CarShareVerify lifecycle vehicle",
-    "Return by 18:00 with matching fuel and no material cabin damage.",
+    JSON.stringify({ vehicle, return_rule: returnRule, deadline }),
     evidence.policy.url,
     evidence.policy.digest,
+    minor,
     major,
   ], deposit);
   rental = await readJson(renterClient, "get_rental", [rentalId]);
-  assert(rental.status === "AWAITING_FEE_BAND", "Rental escrow did not open", { opened, rental });
+  assert(rental.status === "AWAITING_PICKUP_OWNER", "Rental escrow did not open", { opened, rental });
   assert(rental.renter === renter.address.toLowerCase(), "Renter identity was not sender-bound", rental);
   assert(rental.owner === owner.address.toLowerCase(), "Owner assignment mismatch", rental);
   assert(rental.deposit === deposit.toString(), "Deposit custody mismatch", rental);
+  assert(rental.deadline === deadline, "Recovery deadline was not locked", rental);
+  assert(rental.minor_deduction === minor.toString(), "Minor deduction was not locked", rental);
   print({ step: "open_rental", transaction: opened, rental });
-}
-
-if (rental.status === "AWAITING_FEE_BAND") {
-  const feeBand = await write(renterClient, "lock_minor_deduction", [rentalId, minor]);
-  rental = await readJson(renterClient, "get_rental", [rentalId]);
-  assert(rental.status === "AWAITING_PICKUP_OWNER", "Minor deduction was not locked", { feeBand, rental });
-  print({ step: "lock_minor_deduction", transaction: feeBand, rental });
 }
 
 if (rental.status === "AWAITING_PICKUP_OWNER") {
@@ -176,6 +177,8 @@ if (rental.status === "READY_FOR_REVIEW") {
   rental = await readJson(renterClient, "get_rental", [rentalId]);
   assert(["RULING_READY", "EVIDENCE_UNAVAILABLE"].includes(rental.status),
     "Jury did not produce a settlement or recovery state", { review, rental });
+  assert(rental.status === "RULING_READY" && rental.decision === expectedDecision,
+    "Verified fixture did not produce its expected jury decision", { expectedDecision, review, rental });
   print({ step: "review_return", transaction: review, rental });
 }
 
@@ -185,24 +188,37 @@ if (rental.status === "RULING_READY") {
   assert(["REFUNDED", "SETTLED_MINOR", "SETTLED_MAJOR"].includes(rental.status),
     "Jury ruling was not settled", { settlement, rental });
   print({ step: "settle", transaction: settlement, rental });
-} else {
-  const renterApproval = await write(renterClient, "approve_unavailable_refund", [rentalId]);
-  const ownerApproval = await write(ownerClient, "approve_unavailable_refund", [rentalId]);
-  rental = await readJson(renterClient, "get_rental", [rentalId]);
-  assert(rental.status === "REFUNDED", "Mutual recovery did not refund renter", {
-    renterApproval,
-    ownerApproval,
-    rental,
-  });
-  print({ step: "mutual_recovery", transactions: [renterApproval, ownerApproval], rental });
+} else if (rental.status === "EVIDENCE_UNAVAILABLE") {
+  if (process.env.RECOVER_EXPIRED === "true") {
+    const recovery = await write(renterClient, "recover_expired", [rentalId]);
+    rental = await readJson(renterClient, "get_rental", [rentalId]);
+    assert(rental.status === "REFUNDED_AFTER_TIMEOUT", "Timeout recovery did not refund renter", { recovery, rental });
+    print({ step: "timeout_recovery", transaction: recovery, rental });
+  } else {
+    print({ step: "recovery_waiting", rental, note: "Set RECOVER_EXPIRED=true after the stored deadline expires to exercise the one-party recovery path." });
+  }
 }
 
 const stateAfter = await readJson(renterClient, "get_state");
-assert(rental.deposit === "0", "Rental retained escrow after terminal state", rental);
-assert(BigInt(stateAfter.active_escrow) === 0n,
-  "Active escrow remained after terminal lifecycle", { stateBefore, stateAfter });
-assert(BigInt(stateAfter.total_owner_paid) + BigInt(stateAfter.total_renter_refunded)
-  === BigInt(stateAfter.total_transferred), "Global payout conservation failed", stateAfter);
+if (["REFUNDED", "REFUNDED_AFTER_TIMEOUT", "SETTLED_MINOR", "SETTLED_MAJOR"].includes(rental.status)) {
+  assert(rental.deposit === "0", "Rental retained escrow after terminal state", rental);
+  assert(BigInt(stateAfter.active_escrow) === BigInt(stateBefore.active_escrow),
+    "This lifecycle did not clear its escrow", { stateBefore, stateAfter });
+  assert(BigInt(stateAfter.total_owner_paid) + BigInt(stateAfter.total_renter_refunded)
+    === BigInt(stateAfter.total_transferred), "Global payout conservation failed", stateAfter);
+
+  const ownerDelta = BigInt(stateAfter.total_owner_paid) - BigInt(stateBefore.total_owner_paid);
+  const renterDelta = BigInt(stateAfter.total_renter_refunded) - BigInt(stateBefore.total_renter_refunded);
+  const transferDelta = BigInt(stateAfter.total_transferred) - BigInt(stateBefore.total_transferred);
+  const expectedOwnerPayout = rental.status === "SETTLED_MINOR" ? minor
+    : rental.status === "SETTLED_MAJOR" ? major : 0n;
+  assert(ownerDelta === expectedOwnerPayout,
+    "Owner transfer did not match the selected payout band", { expectedOwnerPayout, ownerDelta, rental });
+  assert(renterDelta === deposit - expectedOwnerPayout,
+    "Renter refund did not match the selected payout band", { deposit, expectedOwnerPayout, renterDelta, rental });
+  assert(transferDelta === deposit,
+    "Settlement did not transfer the full contract-held deposit", { deposit, transferDelta, rental });
+}
 
 print({
   lifecycleVerified: true,

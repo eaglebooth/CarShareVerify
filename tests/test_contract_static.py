@@ -26,6 +26,20 @@ class ContractStaticTests(unittest.TestCase):
         self.assertIn("@gl.public.write.payable", SOURCE)
         self.assertIn("emit_transfer(value=owner_amount)", SOURCE)
         self.assertIn("emit_transfer(value=renter_amount)", SOURCE)
+        self.assertIn("hashlib.sha256", SOURCE)
+        self.assertIn("def recover_expired", SOURCE)
+        self.assertIn("def _finalize_ruling", SOURCE)
+        self.assertIn('if status == "RULING_READY":', SOURCE)
+        self.assertIn('"AWAITING_PICKUP_OWNER"', SOURCE)
+        self.assertIn('"AWAITING_RETURN_OWNER"', SOURCE)
+        self.assertIn('"SETTLED_MAJOR"', SOURCE)
+        self.assertNotIn("approve_unavailable_refund", SOURCE)
+        self.assertNotIn("rental_owner_recovery", SOURCE)
+        self.assertNotIn("rental_renter_recovery", SOURCE)
+        self.assertNotIn("AWAITING_FEE_BAND", SOURCE)
+        self.assertNotIn("def set_deadline", SOURCE)
+        self.assertNotIn("def lock_minor_deduction", SOURCE)
+        self.assertGreaterEqual(SOURCE.count("self._require_before_deadline(rental_id)"), 6)
 
     def test_public_methods_have_no_more_than_six_parameters(self):
         for node in ast.walk(TREE):
@@ -34,7 +48,7 @@ class ContractStaticTests(unittest.TestCase):
             if any(isinstance(item, ast.Attribute) and item.attr in ("write", "view", "payable") for item in node.decorator_list):
                 self.assertLessEqual(len(node.args.args) - 1, 6, node.name)
 
-    def test_reviewer_critical_guards_exist(self):
+    def test_critical_guards_exist(self):
         for marker in [
             'raise gl.vm.UserError("OWNER_ONLY")',
             'raise gl.vm.UserError("RENTER_ONLY")',
@@ -45,6 +59,14 @@ class ContractStaticTests(unittest.TestCase):
             "https://ipfs.io/ipfs/",
             "https://arweave.net/",
             'value.startswith("sha256:")',
+            'gl.message_raw["datetime"]',
+            'raise gl.vm.UserError("RECOVERY_DEADLINE_NOT_REACHED")',
+            'raise gl.vm.UserError("RECOVERY_REQUIRED")',
+            'def _require_before_deadline',
+            'raise gl.vm.UserError("INVALID_LOCKED_TERMS")',
+            'if not self._consistent_verdict',
+            'if "_DIGEST_MISMATCH" in sources or "_UNAVAILABLE" in sources:',
+            'minor_count >= u256(2)',
         ]:
             self.assertIn(marker, SOURCE)
 

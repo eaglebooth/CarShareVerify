@@ -3,6 +3,7 @@
 from genlayer import *
 import typing
 import json
+import hashlib
 
 
 @gl.evm.contract_interface
@@ -22,6 +23,7 @@ class CarShareVerify(gl.Contract):
     rental_return_rule: TreeMap[u256, str]
     rental_policy_url: TreeMap[u256, str]
     rental_policy_digest: TreeMap[u256, str]
+    rental_deadline: TreeMap[u256, str]
     rental_pickup_owner_url: TreeMap[u256, str]
     rental_pickup_owner_digest: TreeMap[u256, str]
     rental_pickup_renter_url: TreeMap[u256, str]
@@ -40,8 +42,6 @@ class CarShareVerify(gl.Contract):
     rental_cleanliness: TreeMap[u256, str]
     rental_damage: TreeMap[u256, str]
     rental_timing: TreeMap[u256, str]
-    rental_owner_recovery: TreeMap[u256, u256]
-    rental_renter_recovery: TreeMap[u256, u256]
 
     total_received: u256
     total_owner_paid: u256
@@ -95,6 +95,92 @@ class CarShareVerify(gl.Contract):
             or sender == self.rental_renter[rental_id]
         )
 
+    def _current_datetime(self) -> str:
+        try:
+            value = str(gl.message_raw["datetime"])
+            if "+" in value:
+                value = value.split("+", 1)[0] + "Z"
+            if "." in value:
+                value = value.split(".", 1)[0] + "Z"
+            return value
+        except Exception:
+            return ""
+
+    def _valid_deadline(self, value: str) -> bool:
+        if len(value) < 20 or len(value) > 32 or not value.endswith("Z"):
+            return False
+        if value[4] != "-" or value[7] != "-" or value[10] != "T":
+            return False
+        if value[13] != ":" or value[16] != ":":
+            return False
+        for index in (0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18):
+            if not value[index].isdigit():
+                return False
+        return True
+
+    def _deadline_expired(self, rental_id: u256) -> bool:
+        deadline = self.rental_deadline[rental_id]
+        current = self._current_datetime()
+        return deadline != "" and current != "" and current >= deadline
+
+    def _require_before_deadline(self, rental_id: u256) -> None:
+        # Once the immutable recovery deadline arrives, neither party can keep
+        # the other party's deposit in a nonterminal workflow state.
+        if self._deadline_expired(rental_id):
+            raise gl.vm.UserError("RECOVERY_REQUIRED")
+
+    def _parse_open_terms(self, terms_json: str) -> typing.Any:
+        try:
+            data = json.loads(terms_json)
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        vehicle = str(data.get("vehicle", "")).strip()
+        return_rule = str(data.get("return_rule", "")).strip()
+        deadline = str(data.get("deadline", "")).strip()
+        if len(vehicle) < 5 or len(vehicle) > 120:
+            return None
+        if len(return_rule) < 12 or len(return_rule) > 180:
+            return None
+        if not self._valid_deadline(deadline):
+            return None
+        current = self._current_datetime()
+        if current == "" or deadline <= current:
+            return None
+        return (vehicle, return_rule, deadline)
+
+    def _consistent_verdict(
+        self,
+        decision: str,
+        fuel: str,
+        cleanliness: str,
+        damage: str,
+        timing: str,
+    ) -> bool:
+        fields = (fuel, cleanliness, damage, timing)
+        if decision == "UNAVAILABLE":
+            return all(value == "UNVERIFIED" for value in fields)
+        if any(value == "UNVERIFIED" for value in fields):
+            return False
+        severe = fuel == "SEVERE" or cleanliness == "HEAVY" or damage == "MATERIAL"
+        minor_count = u256(0)
+        if fuel == "LOW":
+            minor_count = minor_count + u256(1)
+        if cleanliness == "LIGHT":
+            minor_count = minor_count + u256(1)
+        if damage == "COSMETIC":
+            minor_count = minor_count + u256(1)
+        if timing == "LATE":
+            minor_count = minor_count + u256(1)
+        if decision == "FULL_REFUND":
+            return fuel == "MATCH" and cleanliness == "CLEAN" and damage == "NONE" and timing == "ON_TIME"
+        if decision == "MINOR_DEDUCTION":
+            return minor_count == u256(1) and not severe
+        if decision == "MAJOR_DEDUCTION":
+            return severe or minor_count >= u256(2)
+        return False
+
     def _parse_verdict(self, result: typing.Any) -> typing.Any:
         if isinstance(result, str):
             try:
@@ -126,16 +212,20 @@ class CarShareVerify(gl.Contract):
         if timing not in ("ON_TIME", "LATE", "UNVERIFIED"):
             return None
         reason = str(data.get("reason", "No evidence-based reason returned."))[:900]
+        if len(reason.strip()) < 12:
+            return None
+        if not self._consistent_verdict(decision, fuel, cleanliness, damage, timing):
+            return None
         return (decision, fuel, cleanliness, damage, timing, reason)
 
     @gl.public.write.payable
     def open_rental(
         self,
         owner_address: str,
-        vehicle_label: str,
-        return_rule: str,
+        terms_json: str,
         policy_url: str,
         policy_digest: str,
+        minor_deduction: u256,
         major_deduction: u256,
     ) -> typing.Any:
         renter = gl.message.sender_address.as_hex.lower()
@@ -143,18 +233,20 @@ class CarShareVerify(gl.Contract):
         deposit = gl.message.value
         if not self._valid_address(owner) or owner == renter:
             raise gl.vm.UserError("INVALID_OWNER")
-        if len(vehicle_label) < 5 or len(vehicle_label) > 120:
-            raise gl.vm.UserError("INVALID_VEHICLE")
-        if len(return_rule) < 12 or len(return_rule) > 180:
-            raise gl.vm.UserError("INVALID_RETURN_RULE")
+        terms = self._parse_open_terms(terms_json)
+        if terms is None:
+            raise gl.vm.UserError("INVALID_LOCKED_TERMS")
+        vehicle_label, return_rule, deadline = terms
         if not self._valid_immutable_url(policy_url):
             raise gl.vm.UserError("IMMUTABLE_POLICY_REQUIRED")
         if not self._valid_digest(policy_digest):
             raise gl.vm.UserError("INVALID_POLICY_DIGEST")
         if deposit == u256(0):
             raise gl.vm.UserError("DEPOSIT_REQUIRED")
-        if major_deduction == u256(0) or major_deduction >= deposit:
-            raise gl.vm.UserError("INVALID_MAJOR_DEDUCTION")
+        if minor_deduction == u256(0) or major_deduction == u256(0):
+            raise gl.vm.UserError("INVALID_DEDUCTION_BAND")
+        if minor_deduction >= major_deduction or major_deduction >= deposit:
+            raise gl.vm.UserError("INVALID_DEDUCTION_BAND")
 
         rental_id = self.rental_count
         self.rental_owner[rental_id] = owner
@@ -163,6 +255,7 @@ class CarShareVerify(gl.Contract):
         self.rental_return_rule[rental_id] = return_rule
         self.rental_policy_url[rental_id] = policy_url
         self.rental_policy_digest[rental_id] = policy_digest.lower()
+        self.rental_deadline[rental_id] = deadline
         self.rental_pickup_owner_url[rental_id] = ""
         self.rental_pickup_owner_digest[rental_id] = ""
         self.rental_pickup_renter_url[rental_id] = ""
@@ -172,38 +265,19 @@ class CarShareVerify(gl.Contract):
         self.rental_return_renter_url[rental_id] = ""
         self.rental_return_renter_digest[rental_id] = ""
         self.rental_deposit[rental_id] = deposit
-        self.rental_minor_deduction[rental_id] = u256(0)
+        self.rental_minor_deduction[rental_id] = minor_deduction
         self.rental_major_deduction[rental_id] = major_deduction
-        self.rental_status[rental_id] = "AWAITING_FEE_BAND"
+        self.rental_status[rental_id] = "AWAITING_PICKUP_OWNER"
         self.rental_decision[rental_id] = "PENDING"
-        self.rental_reason[rental_id] = "Waiting for the renter to lock the minor deduction band."
+        self.rental_reason[rental_id] = "Escrow, both deduction bands, and the recovery deadline are locked; waiting for owner pickup evidence."
         self.rental_fuel[rental_id] = "UNVERIFIED"
         self.rental_cleanliness[rental_id] = "UNVERIFIED"
         self.rental_damage[rental_id] = "UNVERIFIED"
         self.rental_timing[rental_id] = "UNVERIFIED"
-        self.rental_owner_recovery[rental_id] = u256(0)
-        self.rental_renter_recovery[rental_id] = u256(0)
         self.total_received = self.total_received + deposit
         self.active_escrow = self.active_escrow + deposit
         self.rental_count = rental_id + u256(1)
         return rental_id
-
-    @gl.public.write
-    def lock_minor_deduction(self, rental_id: u256, minor_deduction: u256) -> str:
-        if rental_id >= self.rental_count:
-            raise gl.vm.UserError("RENTAL_NOT_FOUND")
-        renter = self.rental_renter[rental_id]
-        if gl.message.sender_address.as_hex.lower() != renter:
-            raise gl.vm.UserError("RENTER_ONLY")
-        if self.rental_status[rental_id] != "AWAITING_FEE_BAND":
-            raise gl.vm.UserError("FEE_BAND_LOCKED")
-        major = self.rental_major_deduction[rental_id]
-        if minor_deduction == u256(0) or minor_deduction >= major:
-            raise gl.vm.UserError("INVALID_MINOR_DEDUCTION")
-        self.rental_minor_deduction[rental_id] = minor_deduction
-        self.rental_status[rental_id] = "AWAITING_PICKUP_OWNER"
-        self.rental_reason[rental_id] = "Fee bands locked; waiting for owner pickup evidence."
-        return "FEE_BANDS_LOCKED"
 
     @gl.public.write
     def lock_pickup_owner(
@@ -218,6 +292,7 @@ class CarShareVerify(gl.Contract):
             raise gl.vm.UserError("OWNER_ONLY")
         if self.rental_status[rental_id] != "AWAITING_PICKUP_OWNER":
             raise gl.vm.UserError("OWNER_PICKUP_WINDOW_CLOSED")
+        self._require_before_deadline(rental_id)
         if not self._valid_immutable_url(evidence_url):
             raise gl.vm.UserError("IMMUTABLE_EVIDENCE_REQUIRED")
         if not self._valid_digest(evidence_digest):
@@ -241,6 +316,7 @@ class CarShareVerify(gl.Contract):
             raise gl.vm.UserError("RENTER_ONLY")
         if self.rental_status[rental_id] != "AWAITING_PICKUP_RENTER":
             raise gl.vm.UserError("RENTER_PICKUP_WINDOW_CLOSED")
+        self._require_before_deadline(rental_id)
         if not self._valid_immutable_url(evidence_url):
             raise gl.vm.UserError("IMMUTABLE_EVIDENCE_REQUIRED")
         if not self._valid_digest(evidence_digest):
@@ -264,6 +340,7 @@ class CarShareVerify(gl.Contract):
             raise gl.vm.UserError("RENTER_ONLY")
         if self.rental_status[rental_id] != "ACTIVE":
             raise gl.vm.UserError("RETURN_WINDOW_CLOSED")
+        self._require_before_deadline(rental_id)
         if not self._valid_immutable_url(evidence_url):
             raise gl.vm.UserError("IMMUTABLE_EVIDENCE_REQUIRED")
         if not self._valid_digest(evidence_digest):
@@ -287,6 +364,7 @@ class CarShareVerify(gl.Contract):
             raise gl.vm.UserError("OWNER_ONLY")
         if self.rental_status[rental_id] != "AWAITING_RETURN_OWNER":
             raise gl.vm.UserError("OWNER_RETURN_WINDOW_CLOSED")
+        self._require_before_deadline(rental_id)
         if not self._valid_immutable_url(evidence_url):
             raise gl.vm.UserError("IMMUTABLE_EVIDENCE_REQUIRED")
         if not self._valid_digest(evidence_digest):
@@ -306,6 +384,7 @@ class CarShareVerify(gl.Contract):
             raise gl.vm.UserError("PARTY_ONLY")
         if self.rental_status[rental_id] != "READY_FOR_REVIEW":
             raise gl.vm.UserError("RETURN_NOT_READY")
+        self._require_before_deadline(rental_id)
 
         vehicle = self.rental_vehicle[rental_id]
         return_rule = self.rental_return_rule[rental_id]
@@ -319,22 +398,41 @@ class CarShareVerify(gl.Contract):
         return_owner_digest = self.rental_return_owner_digest[rental_id]
         return_renter_url = self.rental_return_renter_url[rental_id]
         return_renter_digest = self.rental_return_renter_digest[rental_id]
+        deadline = self.rental_deadline[rental_id]
 
         def evaluate() -> str:
-            def render_source(url: str, label: str) -> str:
+            def render_source(url: str, label: str, expected_digest: str) -> str:
                 try:
-                    content = gl.nondet.web.render(url, mode="text").strip()
+                    # Hash the immutable response bytes, then give that exact payload to
+                    # the jury. web.render can normalize JSON/HTML and would otherwise
+                    # make a valid committed byte digest appear to be a mismatch.
+                    response = gl.nondet.web.get(url)
+                    content = response.body.decode("utf-8")
                     if len(content) < 80:
                         return label + "_UNAVAILABLE"
-                    return content[:2400]
+                    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+                    actual_digest = "sha256:" + digest
+                    if actual_digest.lower() != expected_digest.lower():
+                        return label + "_DIGEST_MISMATCH actual=" + actual_digest
+                    return label + "_VERIFIED_DIGEST=" + actual_digest + "\n" + content[:2400]
                 except Exception:
                     return label + "_UNAVAILABLE"
 
-            policy = render_source(policy_url, "POLICY")
-            pickup_owner = render_source(pickup_owner_url, "PICKUP_OWNER")
-            pickup_renter = render_source(pickup_renter_url, "PICKUP_RENTER")
-            return_owner = render_source(return_owner_url, "RETURN_OWNER")
-            return_renter = render_source(return_renter_url, "RETURN_RENTER")
+            policy = render_source(policy_url, "POLICY", policy_digest)
+            pickup_owner = render_source(pickup_owner_url, "PICKUP_OWNER", pickup_owner_digest)
+            pickup_renter = render_source(pickup_renter_url, "PICKUP_RENTER", pickup_renter_digest)
+            return_owner = render_source(return_owner_url, "RETURN_OWNER", return_owner_digest)
+            return_renter = render_source(return_renter_url, "RETURN_RENTER", return_renter_digest)
+            sources = policy + pickup_owner + pickup_renter + return_owner + return_renter
+            if "_DIGEST_MISMATCH" in sources or "_UNAVAILABLE" in sources:
+                return json.dumps({
+                    "cleanliness": "UNVERIFIED",
+                    "damage": "UNVERIFIED",
+                    "decision": "UNAVAILABLE",
+                    "fuel": "UNVERIFIED",
+                    "reason": "At least one immutable evidence source was unavailable or failed its committed SHA-256 digest check.",
+                    "timing": "UNVERIFIED",
+                }, sort_keys=True, separators=(",", ":"))
             prompt = f"""You are the independent GenLayer vehicle-return jury.
 Real escrowed GEN depends on this ruling. Compare both parties' immutable manifests.
 
@@ -345,8 +443,9 @@ OWNER PICKUP DIGEST: {pickup_owner_digest}
 RENTER PICKUP DIGEST: {pickup_renter_digest}
 OWNER RETURN DIGEST: {return_owner_digest}
 RENTER RETURN DIGEST: {return_renter_digest}
+RECOVERY DEADLINE: {deadline}
 
-LOCKED POLICY
+LOCKED POLICY (the contract has already compared the fetched digest with the committed digest)
 {policy}
 
 PICKUP - OWNER
@@ -361,10 +460,10 @@ RETURN - OWNER
 RETURN - RENTER
 {return_renter}
 
+The contract has verified every fetched source digest against its committed SHA-256 digest.
 Determine only evidence-supported changes in fuel, cleanliness, material damage,
 and authenticated return timing. Ordinary wear is not renter-caused damage.
-Do not infer from missing images. If any source ends in _UNAVAILABLE or the two
-return packets materially contradict one another, choose UNAVAILABLE.
+Do not infer from missing images. If the two return packets materially contradict one another, choose UNAVAILABLE.
 
 Decision bands:
 FULL_REFUND: no chargeable change is supported.
@@ -402,15 +501,7 @@ authenticated timing, or source availability. Minor descriptive wording may diff
             self.rental_status[rental_id] = "RULING_READY"
         return self.rental_status[rental_id]
 
-    @gl.public.write
-    def settle(self, rental_id: u256) -> str:
-        if rental_id >= self.rental_count:
-            raise gl.vm.UserError("RENTAL_NOT_FOUND")
-        sender = gl.message.sender_address.as_hex.lower()
-        if not self._is_party(rental_id, sender):
-            raise gl.vm.UserError("PARTY_ONLY")
-        if self.rental_status[rental_id] != "RULING_READY":
-            raise gl.vm.UserError("RULING_NOT_READY")
+    def _finalize_ruling(self, rental_id: u256) -> str:
         deposit = self.rental_deposit[rental_id]
         if deposit == u256(0) or deposit > self.balance:
             raise gl.vm.UserError("ESCROW_INVARIANT_BROKEN")
@@ -448,35 +539,46 @@ authenticated timing, or source availability. Minor descriptive wording may diff
         return terminal_status
 
     @gl.public.write
-    def approve_unavailable_refund(self, rental_id: u256) -> str:
+    def settle(self, rental_id: u256) -> str:
         if rental_id >= self.rental_count:
             raise gl.vm.UserError("RENTAL_NOT_FOUND")
-        if self.rental_status[rental_id] != "EVIDENCE_UNAVAILABLE":
-            raise gl.vm.UserError("RECOVERY_NOT_AVAILABLE")
         sender = gl.message.sender_address.as_hex.lower()
-        owner = self.rental_owner[rental_id]
-        renter = self.rental_renter[rental_id]
-        if sender == owner:
-            self.rental_owner_recovery[rental_id] = u256(1)
-        elif sender == renter:
-            self.rental_renter_recovery[rental_id] = u256(1)
-        else:
+        if not self._is_party(rental_id, sender):
             raise gl.vm.UserError("PARTY_ONLY")
-        if (
-            self.rental_owner_recovery[rental_id] == u256(1)
-            and self.rental_renter_recovery[rental_id] == u256(1)
-        ):
-            deposit = self.rental_deposit[rental_id]
-            self.rental_deposit[rental_id] = u256(0)
-            self.active_escrow = self.active_escrow - deposit
-            self.total_renter_refunded = self.total_renter_refunded + deposit
-            self.total_transferred = self.total_transferred + deposit
-            self.rental_status[rental_id] = "REFUNDED"
-            self.rental_decision[rental_id] = "MUTUAL_REFUND"
-            self.rental_reason[rental_id] = "Both parties approved evidence recovery."
-            _Recipient(Address(renter)).emit_transfer(value=deposit)
-            return "REFUNDED"
-        return "RECOVERY_APPROVAL_RECORDED"
+        if self.rental_status[rental_id] != "RULING_READY":
+            raise gl.vm.UserError("RULING_NOT_READY")
+        self._require_before_deadline(rental_id)
+        return self._finalize_ruling(rental_id)
+
+    @gl.public.write
+    def recover_expired(self, rental_id: u256) -> str:
+        if rental_id >= self.rental_count:
+            raise gl.vm.UserError("RENTAL_NOT_FOUND")
+        status = self.rental_status[rental_id]
+        if status in ("REFUNDED", "SETTLED_MINOR", "SETTLED_MAJOR", "REFUNDED_AFTER_TIMEOUT"):
+            raise gl.vm.UserError("RECOVERY_NOT_AVAILABLE")
+        if not self._deadline_expired(rental_id):
+            raise gl.vm.UserError("RECOVERY_DEADLINE_NOT_REACHED")
+        sender = gl.message.sender_address.as_hex.lower()
+        renter = self.rental_renter[rental_id]
+        if not self._is_party(rental_id, sender):
+            raise gl.vm.UserError("PARTY_ONLY")
+        if status == "RULING_READY":
+            terminal_status = self._finalize_ruling(rental_id)
+            self.rental_reason[rental_id] = "The locked jury ruling was settled after the immutable recovery deadline."
+            return terminal_status
+        deposit = self.rental_deposit[rental_id]
+        if deposit == u256(0) or deposit > self.balance:
+            raise gl.vm.UserError("ESCROW_INVARIANT_BROKEN")
+        self.rental_deposit[rental_id] = u256(0)
+        self.active_escrow = self.active_escrow - deposit
+        self.total_renter_refunded = self.total_renter_refunded + deposit
+        self.total_transferred = self.total_transferred + deposit
+        self.rental_status[rental_id] = "REFUNDED_AFTER_TIMEOUT"
+        self.rental_decision[rental_id] = "TIMEOUT_REFUND"
+        self.rental_reason[rental_id] = "The rental timed out from " + status + "; the escrow was returned to the renter without a discretionary charge."
+        _Recipient(Address(renter)).emit_transfer(value=deposit)
+        return "REFUNDED_AFTER_TIMEOUT"
 
     @gl.public.view
     def get_rental(self, rental_id: u256) -> str:
@@ -490,6 +592,7 @@ authenticated timing, or source availability. Minor descriptive wording may diff
             "return_rule": self.rental_return_rule[rental_id],
             "policy_url": self.rental_policy_url[rental_id],
             "policy_digest": self.rental_policy_digest[rental_id],
+            "deadline": self.rental_deadline[rental_id],
             "pickup_owner_url": self.rental_pickup_owner_url[rental_id],
             "pickup_renter_url": self.rental_pickup_renter_url[rental_id],
             "return_owner_url": self.rental_return_owner_url[rental_id],
@@ -504,8 +607,6 @@ authenticated timing, or source availability. Minor descriptive wording may diff
             "damage": self.rental_damage[rental_id],
             "timing": self.rental_timing[rental_id],
             "reason": self.rental_reason[rental_id],
-            "owner_recovery": str(self.rental_owner_recovery[rental_id]),
-            "renter_recovery": str(self.rental_renter_recovery[rental_id]),
         }
         return json.dumps(data, sort_keys=True, separators=(",", ":"))
 
