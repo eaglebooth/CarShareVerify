@@ -15,15 +15,33 @@ type Action = {
   fields?: "evidence";
 };
 
-const actions: Record<string, Action> = {
+const normalActions: Record<string, Action> = {
   AWAITING_PICKUP_OWNER: { title: "Owner pickup packet", copy: "Owner commits the vehicle baseline manifest.", method: "lock_pickup_owner", role: "Owner", fields: "evidence" },
   AWAITING_PICKUP_RENTER: { title: "Renter pickup packet", copy: "Renter independently confirms the same baseline.", method: "lock_pickup_renter", role: "Renter", fields: "evidence" },
   ACTIVE: { title: "Renter return packet", copy: "Renter locks the return condition before owner inspection.", method: "submit_return_renter", role: "Renter", fields: "evidence" },
   AWAITING_RETURN_OWNER: { title: "Owner return packet", copy: "Owner supplies the second return manifest.", method: "submit_return_owner", role: "Owner", fields: "evidence" },
   READY_FOR_REVIEW: { title: "Run GenLayer jury", copy: "A party asks validators to compare the complete evidence record.", method: "review_return", role: "Either party" },
   RULING_READY: { title: "Settle complete deposit", copy: "Contract arithmetic applies the selected fixed deduction band.", method: "settle", role: "Either party" },
-  EVIDENCE_UNAVAILABLE: { title: "Recover after deadline", copy: "Either party can return escrow after the locked recovery deadline; neither can veto recovery.", method: "recover_expired", role: "Either party" },
 };
+
+const terminalStates = new Set(["REFUNDED", "SETTLED_MINOR", "SETTLED_MAJOR", "REFUNDED_AFTER_TIMEOUT"]);
+
+function recoveryCopy(status: string) {
+  if (status === "ACTIVE") return "The renter missed the return-evidence deadline. Either party can apply the locked major-deduction band; withholding evidence cannot produce a full refund.";
+  if (status === "AWAITING_RETURN_OWNER") return "The renter supplied return evidence but the owner missed its response deadline. Either party can release the full deposit to the renter.";
+  if (status === "READY_FOR_REVIEW" || status === "EVIDENCE_UNAVAILABLE") return "The evidence path expired without a safe terminal ruling. Either party can apply the precommitted neutral minor-deduction band.";
+  if (status === "RULING_READY") return "The jury already locked an economic band. Either party can execute that exact ruling after the deadline.";
+  return "The rental never became active before the deadline. Either party can return the deposit to the renter.";
+}
+
+function actionFor(rental: RentalState, now: number): Action | null {
+  if (terminalStates.has(rental.status)) return null;
+  const deadline = Date.parse(rental.deadline || "");
+  if (Number.isFinite(deadline) && now >= deadline) {
+    return { title: "Resolve expired case", copy: recoveryCopy(rental.status), method: "recover_expired", role: "Either party" };
+  }
+  return normalActions[rental.status] || null;
+}
 
 export default function RentalDetail() {
   const { id } = useParams<{ id: string }>();
@@ -32,6 +50,7 @@ export default function RentalDetail() {
   const [digest, setDigest] = useState("sha256:");
   const [notice, setNotice] = useState("Loading rental state...");
   const [busy, setBusy] = useState(false);
+  const [now, setNow] = useState(0);
 
   const sync = useCallback(async () => {
     const result = await readContract("get_rental", [BigInt(id)]);
@@ -41,15 +60,22 @@ export default function RentalDetail() {
   }, [id]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => void sync(), 0);
-    return () => window.clearTimeout(timer);
+    const initial = window.setTimeout(() => {
+      setNow(Date.now());
+      void sync();
+    }, 0);
+    const clock = window.setInterval(() => setNow(Date.now()), 30_000);
+    return () => {
+      window.clearTimeout(initial);
+      window.clearInterval(clock);
+    };
   }, [sync]);
+
+  const action = rental ? actionFor(rental, now) : null;
 
   async function run(event: FormEvent) {
     event.preventDefault();
-    if (!rental) return;
-    const action = actions[rental.status];
-    if (!action) return;
+    if (!rental || !action) return;
 
     setBusy(true);
     setNotice(`Submitting ${action.method}...`);
@@ -60,8 +86,6 @@ export default function RentalDetail() {
     setBusy(false);
     if (result.success) await sync();
   }
-
-  const action = rental ? actions[rental.status] : null;
 
   return <main className="case-page">
     <div className="case-top">
@@ -79,7 +103,7 @@ export default function RentalDetail() {
       </section>
       <form className="primary-action-panel" onSubmit={run}>
         {action ? <>
-          <div><p className="eyebrow dark">Next contract action · {action.role}</p><h2>{action.title}</h2><p>{action.copy}</p></div>
+          <div><p className="eyebrow dark">Next contract action - {action.role}</p><h2>{action.title}</h2><p>{action.copy}</p></div>
           {action.fields === "evidence" ? <div className="action-fields"><label>Immutable evidence URL<input value={url} onChange={(event) => setUrl(event.target.value)} placeholder="https://arweave.net/..." required /></label><label>SHA-256 digest<input value={digest} onChange={(event) => setDigest(event.target.value)} required /></label></div> : null}
           <button disabled={busy} className="button primary">{busy ? "Submitting..." : action.title} <ArrowRight /></button>
         </> : <div className="terminal-state"><CheckCircle2 /><h2>Rental settlement complete.</h2><p>No further contract action is available.</p></div>}

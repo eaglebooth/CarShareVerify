@@ -6,6 +6,23 @@ import json
 import hashlib
 
 
+def recovery_decision_for_status(status: str) -> str:
+    """Return the precommitted economic band for an expired workflow state."""
+    if status in (
+        "AWAITING_PICKUP_OWNER",
+        "AWAITING_PICKUP_RENTER",
+        "AWAITING_RETURN_OWNER",
+    ):
+        return "FULL_REFUND"
+    if status == "ACTIVE":
+        return "MAJOR_DEDUCTION"
+    if status in ("READY_FOR_REVIEW", "EVIDENCE_UNAVAILABLE"):
+        return "MINOR_DEDUCTION"
+    if status == "RULING_READY":
+        return "LOCKED_RULING"
+    return "RECOVERY_NOT_AVAILABLE"
+
+
 @gl.evm.contract_interface
 class _Recipient:
     class View:
@@ -560,25 +577,27 @@ authenticated timing, or source availability. Minor descriptive wording may diff
         if not self._deadline_expired(rental_id):
             raise gl.vm.UserError("RECOVERY_DEADLINE_NOT_REACHED")
         sender = gl.message.sender_address.as_hex.lower()
-        renter = self.rental_renter[rental_id]
         if not self._is_party(rental_id, sender):
             raise gl.vm.UserError("PARTY_ONLY")
-        if status == "RULING_READY":
+        recovery_decision = recovery_decision_for_status(status)
+        if recovery_decision == "RECOVERY_NOT_AVAILABLE":
+            raise gl.vm.UserError("RECOVERY_NOT_AVAILABLE")
+        if recovery_decision == "LOCKED_RULING":
             terminal_status = self._finalize_ruling(rental_id)
             self.rental_reason[rental_id] = "The locked jury ruling was settled after the immutable recovery deadline."
             return terminal_status
-        deposit = self.rental_deposit[rental_id]
-        if deposit == u256(0) or deposit > self.balance:
-            raise gl.vm.UserError("ESCROW_INVARIANT_BROKEN")
-        self.rental_deposit[rental_id] = u256(0)
-        self.active_escrow = self.active_escrow - deposit
-        self.total_renter_refunded = self.total_renter_refunded + deposit
-        self.total_transferred = self.total_transferred + deposit
-        self.rental_status[rental_id] = "REFUNDED_AFTER_TIMEOUT"
-        self.rental_decision[rental_id] = "TIMEOUT_REFUND"
-        self.rental_reason[rental_id] = "The rental timed out from " + status + "; the escrow was returned to the renter without a discretionary charge."
-        _Recipient(Address(renter)).emit_transfer(value=deposit)
-        return "REFUNDED_AFTER_TIMEOUT"
+        self.rental_decision[rental_id] = recovery_decision
+        terminal_status = self._finalize_ruling(rental_id)
+        if status in ("AWAITING_PICKUP_OWNER", "AWAITING_PICKUP_RENTER"):
+            reason = "The rental never became active before the deadline, so the renter recovered the locked deposit."
+        elif status == "AWAITING_RETURN_OWNER":
+            reason = "The renter locked return evidence but the owner withheld its response, so the renter recovered the deposit."
+        elif status == "ACTIVE":
+            reason = "The renter withheld required return evidence; the locked major-deduction band was applied without giving either party a veto."
+        else:
+            reason = "The completed or contradictory evidence did not reach a terminal ruling; the locked neutral minor-deduction band was applied."
+        self.rental_reason[rental_id] = reason
+        return terminal_status
 
     @gl.public.view
     def get_rental(self, rental_id: u256) -> str:

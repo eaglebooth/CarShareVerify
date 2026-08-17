@@ -192,7 +192,8 @@ if (rental.status === "RULING_READY") {
   if (process.env.RECOVER_EXPIRED === "true") {
     const recovery = await write(renterClient, "recover_expired", [rentalId]);
     rental = await readJson(renterClient, "get_rental", [rentalId]);
-    assert(rental.status === "REFUNDED_AFTER_TIMEOUT", "Timeout recovery did not refund renter", { recovery, rental });
+    assert(rental.status === "SETTLED_MINOR" && rental.decision === "MINOR_DEDUCTION",
+      "Unavailable-evidence recovery did not apply the neutral minor band", { recovery, rental });
     print({ step: "timeout_recovery", transaction: recovery, rental });
   } else {
     print({ step: "recovery_waiting", rental, note: "Set RECOVER_EXPIRED=true after the stored deadline expires to exercise the one-party recovery path." });

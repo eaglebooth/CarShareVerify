@@ -14,7 +14,7 @@ Fuel gauges, cabin cleanliness, material damage, ordinary wear, and return timin
 4. Both parties commit return manifests.
 5. GenLayer validators compare the evidence with `prompt_comparative`.
 6. The contract transfers the complete deposit according to the selected fixed band.
-7. After the immutable deadline, normal actions are closed. Either party can trigger non-vetoable recovery: incomplete evidence returns the full deposit to the renter, while a completed jury ruling settles its locked payout band instead.
+7. After the immutable deadline, normal actions are closed. Either party can trigger the same non-vetoable recovery matrix: pre-activation abandonment and owner non-response refund the renter; renter return-evidence withholding applies the locked major deduction; unresolved complete or unavailable evidence applies the neutral minor deduction; and a completed jury ruling settles its locked payout band.
 
 ## Structure
 
@@ -42,8 +42,8 @@ Copy `frontend/.env.example` to `frontend/.env.local` after manually deploying t
 
 The production frontend is pinned to the verified Studionet deployment:
 
-- Contract: `0x3A2B4C7E886472140422c84653a919a612fC5654`
-- Explorer: https://explorer-studio.genlayer.com/address/0x3A2B4C7E886472140422c84653a919a612fC5654
+- Contract: `0x98C710aDc5C012d28580589fEDAB05268B719ed8`
+- Explorer: https://explorer-studio.genlayer.com/address/0x98C710aDc5C012d28580589fEDAB05268B719ed8
 
 Any Studionet deployment can be pasted on the `/contract` page without changing the production default.
 
@@ -82,7 +82,7 @@ Read the same public state without wallet keys:
 
 ```bash
 cd frontend
-CONTRACT_ADDRESS=0x3A2B4C7E886472140422c84653a919a612fC5654 node scripts/inspect-state.mjs
+CONTRACT_ADDRESS=0x98C710aDc5C012d28580589fEDAB05268B719ed8 node scripts/inspect-state.mjs
 ```
 
 ## Verification checks
@@ -91,5 +91,7 @@ CONTRACT_ADDRESS=0x3A2B4C7E886472140422c84653a919a612fC5654 node scripts/inspect
 - Use two wallets for renter and owner actions.
 - Inspect the payable open transaction and settlement transfers in Explorer.
 - Verify that duplicate, wrong-role, wrong-state, invalid-value, digest-mismatch, contradictory-verdict, and pre-deadline recovery calls do not mutate state.
-- Verify that a post-deadline recovery from any incomplete stage (`AWAITING_PICKUP_OWNER` through `EVIDENCE_UNAVAILABLE`) refunds the renter exactly once.
+- Execute the production `recover_expired` method directly for both parties in every nonterminal state; tests must verify the exact transfer amounts and value conservation, not a separate model.
+- Verify the immutable recovery matrix: pre-activation abandonment and owner non-response refund the renter; renter withholding return evidence in `ACTIVE` applies the major deduction; unresolved complete or unavailable evidence applies the minor deduction.
+- Verify that an `ACTIVE` renter cannot obtain a full refund by withholding return evidence.
 - Verify that a post-deadline recovery from `RULING_READY` executes the already locked `FULL_REFUND`, `MINOR_DEDUCTION`, or `MAJOR_DEDUCTION` payout band exactly once.

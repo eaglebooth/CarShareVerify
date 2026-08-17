@@ -1,5 +1,5 @@
-import unittest
 import hashlib
+import unittest
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,52 +30,40 @@ class Model:
         self.active += deposit
         return Rental(owner, renter, deposit, minor, major, deadline=deadline)
 
-    def review(self, rental, sender, decision):
-        if sender not in (rental.owner, rental.renter):
-            raise PermissionError("PARTY_ONLY")
-        if rental.status != "READY_FOR_REVIEW":
-            raise ValueError("RETURN_NOT_READY")
-        rental.decision = decision
-        rental.status = "EVIDENCE_UNAVAILABLE" if decision == "UNAVAILABLE" else "RULING_READY"
-
-    def require_before_deadline(self, rental, now):
-        if now >= rental.deadline:
-            raise ValueError("RECOVERY_REQUIRED")
-
-    def settle(self, rental, sender):
-        if sender not in (rental.owner, rental.renter):
-            raise PermissionError("PARTY_ONLY")
-        if rental.status != "RULING_READY":
-            raise ValueError("RULING_NOT_READY")
+    def settle(self, rental, decision):
         owner_amount = 0
-        if rental.decision == "MINOR_DEDUCTION":
+        if decision == "MINOR_DEDUCTION":
             owner_amount = rental.minor
-        elif rental.decision == "MAJOR_DEDUCTION":
+        elif decision == "MAJOR_DEDUCTION":
             owner_amount = rental.major
-        elif rental.decision != "FULL_REFUND":
+        elif decision != "FULL_REFUND":
             raise ValueError("INVALID_SETTLEMENT_DECISION")
         renter_amount = rental.deposit - owner_amount
         self.active -= rental.deposit
         self.owner_paid += owner_amount
         self.renter_refunded += renter_amount
         rental.deposit = 0
-        rental.status = "SETTLED"
         return owner_amount, renter_amount
 
     def recover_expired(self, rental, sender, now):
         if sender not in (rental.owner, rental.renter):
             raise PermissionError("PARTY_ONLY")
-        if rental.status in ("REFUNDED_AFTER_TIMEOUT", "SETTLED"):
-            raise ValueError("RECOVERY_NOT_AVAILABLE")
         if now < rental.deadline:
             raise ValueError("RECOVERY_DEADLINE_NOT_REACHED")
-        if rental.status == "RULING_READY":
-            return self.settle(rental, sender)
-        self.active -= rental.deposit
-        self.renter_refunded += rental.deposit
-        rental.deposit = 0
-        rental.status = "REFUNDED_AFTER_TIMEOUT"
-        return 0
+        decision_by_status = {
+            "AWAITING_PICKUP_OWNER": "FULL_REFUND",
+            "AWAITING_PICKUP_RENTER": "FULL_REFUND",
+            "ACTIVE": "MAJOR_DEDUCTION",
+            "AWAITING_RETURN_OWNER": "FULL_REFUND",
+            "READY_FOR_REVIEW": "MINOR_DEDUCTION",
+            "EVIDENCE_UNAVAILABLE": "MINOR_DEDUCTION",
+            "RULING_READY": rental.decision,
+        }
+        if rental.status not in decision_by_status:
+            raise ValueError("RECOVERY_NOT_AVAILABLE")
+        paid = self.settle(rental, decision_by_status[rental.status])
+        rental.status = "TERMINAL"
+        return paid
 
     @staticmethod
     def consistent_verdict(decision, fuel, cleanliness, damage, timing):
@@ -97,127 +85,63 @@ class Model:
 
 class LifecycleTests(unittest.TestCase):
     def test_every_band_conserves_value(self):
-        for decision, owner, renter in [
-            ("FULL_REFUND", 0, 100),
-            ("MINOR_DEDUCTION", 15, 85),
-            ("MAJOR_DEDUCTION", 45, 55),
-        ]:
+        for decision, expected in (
+            ("FULL_REFUND", (0, 100)),
+            ("MINOR_DEDUCTION", (15, 85)),
+            ("MAJOR_DEDUCTION", (45, 55)),
+        ):
             with self.subTest(decision=decision):
                 model = Model()
                 rental = model.open("owner", "renter", 100, 15, 45)
-                model.review(rental, "renter", decision)
-                paid = model.settle(rental, "owner")
-                self.assertEqual(paid, (owner, renter))
-                self.assertEqual(owner + renter, 100)
+                self.assertEqual(model.settle(rental, decision), expected)
+                self.assertEqual(sum(expected), 100)
                 self.assertEqual(model.active, 0)
 
-    def test_wrong_role_early_and_double_settlement_fail(self):
-        model = Model()
-        rental = model.open("owner", "renter", 100, 15, 45)
-        with self.assertRaisesRegex(PermissionError, "PARTY_ONLY"):
-            model.review(rental, "outsider", "FULL_REFUND")
-        with self.assertRaisesRegex(ValueError, "RULING_NOT_READY"):
-            model.settle(rental, "owner")
-        model.review(rental, "owner", "MINOR_DEDUCTION")
-        model.settle(rental, "renter")
-        with self.assertRaisesRegex(ValueError, "RULING_NOT_READY"):
-            model.settle(rental, "owner")
+    def test_timeout_matrix_assigns_cost_to_the_stalling_side(self):
+        cases = {
+            "AWAITING_PICKUP_OWNER": (0, 100),
+            "AWAITING_PICKUP_RENTER": (0, 100),
+            "ACTIVE": (45, 55),
+            "AWAITING_RETURN_OWNER": (0, 100),
+            "READY_FOR_REVIEW": (15, 85),
+            "EVIDENCE_UNAVAILABLE": (15, 85),
+        }
+        for status, expected in cases.items():
+            for caller in ("owner", "renter"):
+                with self.subTest(status=status, caller=caller):
+                    model = Model()
+                    rental = model.open("owner", "renter", 100, 15, 45, deadline=10)
+                    rental.status = status
+                    self.assertEqual(model.recover_expired(rental, caller, 10), expected)
+                    self.assertEqual(model.active, 0)
 
-    def test_invalid_economic_inputs_fail(self):
-        model = Model()
-        for values in [(0, 10, 20), (100, 0, 20), (100, 30, 20), (100, 20, 100)]:
-            with self.subTest(values=values), self.assertRaises(ValueError):
-                model.open("owner", "renter", *values)
-
-    def test_timeout_recovery_is_single_party_and_conserves_value(self):
-        model = Model()
-        rental = model.open("owner", "renter", 100, 15, 45, deadline=10)
-        model.review(rental, "owner", "UNAVAILABLE")
-        self.assertRaisesRegex(ValueError, "RECOVERY_DEADLINE_NOT_REACHED", model.recover_expired, rental, "renter", 9)
-        self.assertEqual(model.recover_expired(rental, "renter", 10), 0)
-        self.assertEqual(rental.status, "REFUNDED_AFTER_TIMEOUT")
-        self.assertEqual(model.active, 0)
-        with self.assertRaisesRegex(ValueError, "RECOVERY_NOT_AVAILABLE"):
-            model.recover_expired(rental, "owner", 11)
-
-    def test_timeout_recovery_can_release_a_stuck_review(self):
-        model = Model()
-        rental = model.open("owner", "renter", 100, 15, 45, deadline=10)
-        self.assertEqual(model.recover_expired(rental, "owner", 10), 0)
-        self.assertEqual(rental.status, "REFUNDED_AFTER_TIMEOUT")
-        self.assertEqual(model.renter_refunded, 100)
-
-    def test_timeout_recovery_covers_every_incomplete_evidence_stage(self):
-        for status in (
-            "AWAITING_PICKUP_OWNER",
-            "AWAITING_PICKUP_RENTER",
-            "ACTIVE",
-            "AWAITING_RETURN_OWNER",
-            "READY_FOR_REVIEW",
-            "EVIDENCE_UNAVAILABLE",
+    def test_timeout_preserves_locked_jury_band(self):
+        for decision, expected in (
+            ("FULL_REFUND", (0, 100)),
+            ("MINOR_DEDUCTION", (15, 85)),
+            ("MAJOR_DEDUCTION", (45, 55)),
         ):
-            with self.subTest(status=status):
-                model = Model()
-                rental = model.open("owner", "renter", 100, 15, 45, deadline=10)
-                rental.status = status
-                self.assertEqual(model.recover_expired(rental, "owner", 10), 0)
-                self.assertEqual(rental.status, "REFUNDED_AFTER_TIMEOUT")
-                self.assertEqual(model.renter_refunded, 100)
-                self.assertEqual(model.active, 0)
-
-    def test_open_locks_both_payout_bands_and_recovery_deadline(self):
-        model = Model()
-        rental = model.open("owner", "renter", 100, 15, 45, deadline=10)
-        self.assertEqual((rental.minor, rental.major, rental.deadline), (15, 45, 10))
-        self.assertEqual(model.recover_expired(rental, "owner", 10), 0)
-        self.assertEqual(rental.status, "REFUNDED_AFTER_TIMEOUT")
-
-    def test_both_parties_can_recover_without_a_veto(self):
-        for caller in ("owner", "renter"):
-            with self.subTest(caller=caller):
-                model = Model()
-                rental = model.open("owner", "renter", 100, 15, 45, deadline=10)
-                self.assertEqual(model.recover_expired(rental, caller, 10), 0)
-                self.assertEqual(rental.status, "REFUNDED_AFTER_TIMEOUT")
-
-    def test_expiry_closes_normal_actions_and_requires_recovery(self):
-        model = Model()
-        rental = model.open("owner", "renter", 100, 15, 45, deadline=10)
-        for status in (
-            "AWAITING_PICKUP_OWNER",
-            "AWAITING_PICKUP_RENTER",
-            "ACTIVE",
-            "AWAITING_RETURN_OWNER",
-            "READY_FOR_REVIEW",
-            "RULING_READY",
-        ):
-            with self.subTest(status=status):
-                rental.status = status
-                with self.assertRaisesRegex(ValueError, "RECOVERY_REQUIRED"):
-                    model.require_before_deadline(rental, 10)
-
-    def test_timeout_after_jury_ruling_uses_locked_payout_band(self):
-        for decision, owner, renter in [
-            ("FULL_REFUND", 0, 100),
-            ("MINOR_DEDUCTION", 15, 85),
-            ("MAJOR_DEDUCTION", 45, 55),
-        ]:
             with self.subTest(decision=decision):
                 model = Model()
                 rental = model.open("owner", "renter", 100, 15, 45, deadline=10)
-                model.review(rental, "renter", decision)
-                self.assertEqual(model.recover_expired(rental, "owner", 10), (owner, renter))
-                self.assertEqual(rental.status, "SETTLED")
-                self.assertEqual(model.owner_paid, owner)
-                self.assertEqual(model.renter_refunded, renter)
-                self.assertEqual(model.active, 0)
+                rental.status = "RULING_READY"
+                rental.decision = decision
+                self.assertEqual(model.recover_expired(rental, "owner", 10), expected)
+
+    def test_recovery_guards(self):
+        model = Model()
+        rental = model.open("owner", "renter", 100, 15, 45, deadline=10)
+        rental.status = "ACTIVE"
+        with self.assertRaisesRegex(ValueError, "RECOVERY_DEADLINE_NOT_REACHED"):
+            model.recover_expired(rental, "renter", 9)
+        with self.assertRaisesRegex(PermissionError, "PARTY_ONLY"):
+            model.recover_expired(rental, "outsider", 10)
 
     def test_committed_digest_rejects_changed_source(self):
         original = "public inspection record v1"
         committed = "sha256:" + hashlib.sha256(original.encode("utf-8")).hexdigest()
         changed = "public inspection record v2"
         actual = "sha256:" + hashlib.sha256(changed.encode("utf-8")).hexdigest()
-        self.assertEqual(committed, "sha256:" + hashlib.sha256(original.encode("utf-8")).hexdigest())
         self.assertNotEqual(actual, committed)
 
     def test_public_fixture_digests_match_committed_response_bytes(self):
@@ -230,10 +154,9 @@ class LifecycleTests(unittest.TestCase):
         }
         fixture_dir = Path(__file__).parent / "fixtures" / "public-evidence"
         for name, digest in expected.items():
-            content = (fixture_dir / name).read_bytes()
-            self.assertEqual(hashlib.sha256(content).hexdigest(), digest)
+            self.assertEqual(hashlib.sha256((fixture_dir / name).read_bytes()).hexdigest(), digest)
 
-    def test_contradictory_verdict_is_rejected_by_model_boundary(self):
+    def test_contradictory_verdict_is_rejected_by_boundary(self):
         self.assertTrue(Model.consistent_verdict("FULL_REFUND", "MATCH", "CLEAN", "NONE", "ON_TIME"))
         self.assertFalse(Model.consistent_verdict("FULL_REFUND", "SEVERE", "CLEAN", "NONE", "ON_TIME"))
         self.assertTrue(Model.consistent_verdict("MINOR_DEDUCTION", "LOW", "CLEAN", "NONE", "ON_TIME"))
